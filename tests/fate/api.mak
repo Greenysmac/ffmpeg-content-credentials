@@ -38,6 +38,10 @@ fate-api-enc-parser: CMD = run $(APITESTSDIR)/api-enc-parser-test$(EXESUF) h261 
 fate-api-enc-parser-cif: $(APITESTSDIR)/api-enc-parser-test$(EXESUF)
 fate-api-enc-parser-cif: CMD = run $(APITESTSDIR)/api-enc-parser-test$(EXESUF) h261 352 288
 
+FATE_API_SAMPLES_LIBAVFORMAT-$(call DEMDEC, MOV, H264, LIBC2PA) += fate-api-c2pa
+fate-api-c2pa: $(APITESTSDIR)/api-c2pa-test$(EXESUF)
+fate-api-c2pa: CMD = run $(APITESTSDIR)/api-c2pa-test$(EXESUF) $(TARGET_SAMPLES)/c2pa/video-signed-faststart.mp4
+
 FATE_API_SAMPLES_LIBAVFORMAT-$(call DEMDEC, FLV, FLV) += fate-api-band
 fate-api-band: $(APITESTSDIR)/api-band-test$(EXESUF)
 fate-api-band: CMD = run $(APITESTSDIR)/api-band-test$(EXESUF) $(TARGET_SAMPLES)/mpeg4/resize_down-up.h263

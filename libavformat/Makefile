@@ -805,6 +805,7 @@ TESTPROGS-$(CONFIG_MP3_MUXER)            += id3v2enc id3v2chap
 TESTPROGS-$(CONFIG_AU_MUXER)             += auenc
 TESTPROGS-$(CONFIG_MPEGTS_DEMUXER)       += mpegts_probe
 TESTPROGS-$(CONFIG_OGG_MUXER)            += ogg_pages
+TESTPROGS-$(CONFIG_LIBC2PA)              += c2pa
 
 TOOLS     = aviocat                                                     \
             ismindex                                                    \
