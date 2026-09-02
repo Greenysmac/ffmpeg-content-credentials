@@ -133,6 +133,22 @@ would like to use AviSynth scripts, then they can install AviSynth(+)
 and FFmpeg will be able to find and use it to open scripts.
 @end float
 
+@section C2PA (Content Credentials)
+
+FFmpeg can make use of the c2pa library (the C bindings of the C2PA reference
+implementation) to read and verify C2PA manifests embedded in media files. C2PA
+(Content Credentials) records the origin and edit history of content and is used
+by broadcasters and news organizations, several of which are C2PA members.
+
+Go to @url{https://github.com/contentauth/c2pa-rs} and follow the instructions
+for building the C bindings (@code{c2pa_c_ffi}). Then pass @code{--enable-libc2pa}
+to configure to enable it.
+
+Support is optional and off by default. When enabled, reading of embedded
+manifests is still an explicit per-input opt-in through the mov/mp4 demuxer's
+@code{export_c2pa} option; see the demuxer documentation. libc2pa is
+LGPL-compatible and does not require @code{--enable-gpl}.
+
 @section Chromaprint
 
 FFmpeg can make use of the Chromaprint library for generating audio fingerprints.

@@ -1047,6 +1047,36 @@ caused by large gaps between packets in different tracks, as MOV/MP4 do not have
 However, this can cause excessive seeking on very badly interleaved files, due to seeking between tracks, so disabling
 it may prevent I/O issues, at the expense of playback.
 
+@item export_c2pa
+Read and verify an embedded C2PA (Content Credentials) manifest, if present,
+and expose the result as C2PA side data on the primary stream. Default is false.
+
+This option is only available when FFmpeg is built with @code{--enable-libc2pa};
+in a default build it does not exist and no C2PA processing takes place. When
+enabled, a C2PA manifest carried in a top-level @code{uuid} box is verified by
+the libc2pa library, which reads the manifest and the asset and checks the
+signature and the hash binding. The validation state is reported as one of
+@code{valid}, @code{valid_untrusted}, @code{invalid} or @code{error}; see
+@command{ffprobe} for how the state is displayed. @code{valid} covers both a
+manifest whose signing certificate chains to a trust anchor and one that
+verifies without trust being established; @code{valid_untrusted} is reported
+when the only failure is that the signing certificate is not in a trust list.
+
+A credential validation outcome never fails the demux: a missing, malformed or
+invalid manifest is reported but the media is still read normally. Failure to
+restore the active input after verification is a source I/O failure, not a
+validation outcome, and aborts header opening with that error. Verification
+reads the input from the start through a separate context, so it requires a
+seekable input; a non-seekable input reports @code{error} and is not read. A
+@code{uuid} box that is not at the top level of the file is not treated as a
+credential. Only the embedded manifest is inspected; a manifest referenced by a
+remote URL is not fetched, so an asset cannot cause network access.
+
+Files signed with the libc2pa test certificate report as @code{valid_untrusted},
+because the manifest and its hash binding are structurally valid but the test
+signing certificate is not in any trust list. Configuring a trust store is not
+exposed as an option in this build.
+
 @end table
 
 @subsection Audible AAX
