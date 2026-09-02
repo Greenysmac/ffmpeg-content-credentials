@@ -7948,10 +7948,39 @@ static int mov_read_uuid(MOVContext *c, AVIOContext *pb, MOVAtom atom)
         0xff, 0xcc, 0x82, 0x63, 0xf8, 0x55, 0x4a, 0x93,
         0x88, 0x14, 0x58, 0x7a, 0x02, 0x52, 0x1f, 0xdd,
     };
+#if CONFIG_LIBC2PA
+    static const AVUUID uuid_c2pa = {
+        0xd8, 0xfe, 0xc3, 0xd6, 0x1b, 0x0e, 0x48, 0x3c,
+        0x92, 0x97, 0x58, 0x28, 0x87, 0x7e, 0xc4, 0x81,
+    };
+#endif
 
     if (atom.size < AV_UUID_LEN || atom.size >= FFMIN(INT_MAX, SIZE_MAX))
         return AVERROR_INVALIDDATA;
 
+#if CONFIG_LIBC2PA
+    /*
+     * The C2PA manifest is carried in a uuid box at the top level of the file
+     * (its parent is the file root), before moov and thus before any stream
+     * exists. Recognize it here, ahead of the stream guard and the per-track
+     * branches below. Only a top-level box is a credential; a uuid with this
+     * UUID nested inside another atom is ignored. The manifest bytes are not
+     * copied out: libc2pa reads and selects the store from the asset during
+     * verification, so the demuxer only records that the box is present.
+     */
+    ret = ffio_read_size(pb, uuid, AV_UUID_LEN);
+    if (ret < 0)
+        return ret;
+    if (c->export_c2pa && c->atom_depth == 1 && av_uuid_equal(uuid, uuid_c2pa)) {
+        c->c2pa_present = 1;
+        return 0;
+    }
+
+    if (c->fc->nb_streams < 1)
+        return 0;
+    st = c->fc->streams[c->fc->nb_streams - 1];
+    sc = st->priv_data;
+#else
     if (c->fc->nb_streams < 1)
         return 0;
     st = c->fc->streams[c->fc->nb_streams - 1];
@@ -7960,6 +7989,7 @@ static int mov_read_uuid(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     ret = ffio_read_size(pb, uuid, AV_UUID_LEN);
     if (ret < 0)
         return ret;
+#endif
     if (av_uuid_equal(uuid, uuid_isml_manifest)) {
         uint8_t *buffer, *ptr;
         char *endptr;
@@ -13706,6 +13736,10 @@ static const AVOption mov_options[] = {
         AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, .flags = FLAGS },
     { "export_xmp", "Export full XMP metadata", OFFSET(export_xmp),
         AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, .flags = FLAGS },
+#if CONFIG_LIBC2PA
+    { "export_c2pa", "Read and verify an embedded C2PA manifest", OFFSET(export_c2pa),
+        AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, .flags = FLAGS },
+#endif
     { "activation_bytes", "Secret bytes for Audible AAX files", OFFSET(activation_bytes),
         AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_DECODING_PARAM },
     { "audible_key", "AES-128 Key for Audible AAXC files", OFFSET(audible_key),

@@ -389,6 +389,10 @@ typedef struct MOVContext {
     int64_t next_root_atom; ///< offset of the next root atom
     int export_all;
     int export_xmp;
+#if CONFIG_LIBC2PA
+    int export_c2pa;             ///< read and verify an embedded C2PA manifest
+    int c2pa_present;            ///< a top-level C2PA manifest box was seen
+#endif
     int *bitrates;          ///< bitrates read before streams creation
     int bitrates_count;
     int moov_retry;
