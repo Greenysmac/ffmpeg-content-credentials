@@ -223,6 +223,7 @@ External library support:
   --enable-libastcenc      enable ASTC image encoding/decoding via astc-encoder [no]
   --enable-libbluray       enable BluRay reading using libbluray [no]
   --enable-libbs2b         enable bs2b DSP library [no]
+  --enable-libc2pa         enable C2PA content credentials via libc2pa [no]
   --enable-libcaca         enable textual display using libcaca [no]
   --enable-libcdio         enable audio CD grabbing with libcdio [no]
   --enable-libcodec2       enable codec2 en/decoding using libcodec2 [no]
@@ -2070,6 +2071,7 @@ EXTERNAL_LIBRARY_LIST="
     libass
     libbluray
     libbs2b
+    libc2pa
     libcaca
     libcodec2
     libdav1d
@@ -4376,6 +4378,7 @@ swscale_suggest="libm stdatomic int128"
 shader_compression_suggest="zlib"
 
 avcodec_extralibs="pthreads_extralibs iconv_extralibs dxva2_extralibs liblcevc_dec_extralibs lcms2_extralibs"
+avformat_extralibs="libc2pa_extralibs"
 avfilter_extralibs="pthreads_extralibs"
 avutil_extralibs="d3d11va_extralibs d3d12va_extralibs mediacodec_extralibs nanosleep_extralibs pthreads_extralibs vaapi_drm_extralibs vaapi_x11_extralibs vaapi_win32_extralibs vdpau_x11_extralibs"
 
@@ -7303,6 +7306,11 @@ enabled libiec61883       && require libiec61883 libiec61883/iec61883.h iec61883
 enabled libass            && require_pkg_config libass "libass >= 0.11.0" ass/ass.h ass_library_init
 enabled libbluray         && require_pkg_config libbluray libbluray libbluray/bluray.h bd_open
 enabled libbs2b           && require_pkg_config libbs2b libbs2b bs2b.h bs2b_open
+# libc2pa (c2pa_c_ffi) tracks a fast-moving 0.x API; the supported release is
+# recorded in libavformat/c2pa.c and checked at runtime. c2pa_c_ffi does not
+# install a pkg-config file, so the link fallback is the usual path.
+enabled libc2pa           && { check_pkg_config libc2pa c2pa_c c2pa.h c2pa_version ||
+                               require libc2pa c2pa.h c2pa_reader_from_context -lc2pa_c; }
 enabled libcaca           && require_pkg_config libcaca caca caca.h caca_create_canvas
 enabled libcodec2         && require libcodec2 codec2/codec2.h codec2_create -lcodec2
 enabled libcurl           && check_pkg_config libcurl "libcurl >= 7.88.0" curl/curl.h curl_easy_init
