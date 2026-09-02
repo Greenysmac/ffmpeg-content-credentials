@@ -30,6 +30,7 @@
 #include <math.h>
 
 #include "libavformat/avformat.h"
+#include "libavformat/c2pa.h"
 #include "libavformat/version.h"
 #include "libavcodec/avcodec.h"
 #include "libavcodec/version.h"
@@ -1311,6 +1312,26 @@ static void print_pkt_side_data(AVTextFormatContext *tfc,
             avtext_print_section_footer(tfc);
         }
         avtext_print_section_footer(tfc);
+    } else if (sd->type == AV_PKT_DATA_C2PA) {
+        /* Payload is a one-byte state (enum FFC2PAState) followed by the
+         * verifier's JSON summary (not NUL-terminated). Presence is reported
+         * whatever the payload looks like; a missing, truncated or
+         * out-of-range state is reported as an error. */
+        static const char *const states[] = {
+            "valid", "valid_untrusted", "invalid", "error",
+        };
+        unsigned state = ff_c2pa_state_from_side_data(sd->data, sd->size);
+
+        print_int("c2pa_present", 1);
+        print_str("c2pa_validation_state",
+                  state < FF_ARRAY_ELEMS(states) ? states[state] : "error");
+        if (sd->size > 1) {
+            char *summary = av_strndup((const char *)sd->data + 1, sd->size - 1);
+            if (summary) {
+                print_str("c2pa_summary", summary);
+                av_free(summary);
+            }
+        }
     }
     avtext_print_section_footer(tfc);
 }
