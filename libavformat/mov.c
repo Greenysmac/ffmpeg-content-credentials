@@ -80,6 +80,10 @@
 #include <zlib.h>
 #endif
 
+#if CONFIG_LIBC2PA
+#include "c2pa.h"
+#endif
+
 #include "qtpalette.h"
 
 /* those functions parse an atom */
@@ -7930,6 +7934,198 @@ out:
     return ret;
 }
 
+#if CONFIG_LIBC2PA
+/* Default read buffer for the verification pass. A source with a fixed block
+ * or maximum packet size caps the pass to that instead (see mov_verify_c2pa). */
+#define MOV_C2PA_IO_BUFFER_SIZE 32768
+
+/*
+ * Attach the C2PA verdict as AV_PKT_DATA_C2PA side data on @p st, replacing an
+ * earlier one. The payload is a one-byte state (enum FFC2PAState) followed by
+ * the reader's JSON summary, if the report could be kept.
+ */
+static int mov_set_c2pa_side_data(AVStream *st, enum FFC2PAState state,
+                                  const char *json, size_t json_len)
+{
+    size_t size = 1 + json_len;
+    uint8_t *sd = av_malloc(size);
+
+    if (!sd)
+        return AVERROR(ENOMEM);
+
+    sd[0] = state;
+    if (json_len)
+        memcpy(sd + 1, json, json_len);
+
+    if (!av_packet_side_data_add(&st->codecpar->coded_side_data,
+                                 &st->codecpar->nb_coded_side_data,
+                                 AV_PKT_DATA_C2PA, sd, size, 0)) {
+        av_free(sd);
+        return AVERROR(ENOMEM);
+    }
+
+    return 0;
+}
+
+/*
+ * Run libc2pa over the asset through an AVIOContext of its own.
+ *
+ * The verification context reads the same byte source as the demuxer but keeps
+ * its own buffer, end-of-file flag and error state, so an I/O failure that only
+ * occurs while the manifest is being checked is confined to the verdict and
+ * cannot be mistaken later for a failure of the media itself. Its buffer and
+ * max_packet_size are taken from the source so a packetized or fixed-block
+ * AVIOContext is never asked for a read larger than it issues itself.
+ *
+ * The two contexts address one stream, so its position is moved for the pass
+ * and put back afterwards; the demuxer's context is not touched at all. The
+ * raw seek callback returns the resulting position, and only an exact match is
+ * a success: a rewind must land on 0 and the restore on the saved position.
+ * Because the seek callback may have moved the source even when it reports
+ * failure, the restore is attempted after any inexact rewind, and if the
+ * original position cannot be positively re-established the media can no longer
+ * be read from the demuxer's buffered state, so header parsing must fail.
+ *
+ * The error state is reserved before the pass, because the report payload is
+ * sized by the asset and its allocation may fail; a detected credential must
+ * not end up looking like an asset that carries none.
+ *
+ * Returns a negative error if the state could not be reserved or the position
+ * could not be restored. Verification outcomes, including a failure to verify,
+ * are reported through @p res.
+ */
+static int mov_verify_c2pa(AVFormatContext *s, AVStream *st, FFC2PAResult *res)
+{
+    AVIOContext *pb = s->pb;
+    FFIOContext vctx;
+    uint8_t *buffer;
+    int buffer_size = pb->max_packet_size ? pb->max_packet_size
+                                          : MOV_C2PA_IO_BUFFER_SIZE;
+    int64_t pos = pb->pos;
+    int64_t restore_ret;
+    int rewound, ret;
+
+    buffer = av_malloc(buffer_size);
+    if (!buffer)
+        return AVERROR(ENOMEM);
+
+    /* Only a return of exactly 0 is a rewind to the start; a nonnegative but
+     * different value has moved the source somewhere unexpected. */
+    rewound = pb->seek(pb->opaque, 0, SEEK_SET) == 0;
+
+    ret = mov_set_c2pa_side_data(st, FF_C2PA_STATE_ERROR, NULL, 0);
+    if (ret >= 0 && rewound) {
+        ffio_init_context(&vctx, buffer, buffer_size, 0, pb->opaque,
+                          pb->read_packet, NULL, pb->seek);
+        /* Preserve a packetized source's per-read cap that ffio_init_context
+         * clears; fill_buffer() uses it to bound each read_packet request. */
+        vctx.pub.max_packet_size = pb->max_packet_size;
+        if (ff_c2pa_verify(s, &vctx.pub, res) < 0)
+            ff_c2pa_result_free(res);
+    } else if (ret >= 0) {
+        av_log(s, AV_LOG_WARNING,
+               "C2PA manifest present but rewind failed; not verified\n");
+    }
+
+    /* Restore unconditionally: the rewind may have moved the source even when
+     * it reported failure, so the position must be re-established either way. */
+    restore_ret = pb->seek(pb->opaque, pos, SEEK_SET);
+    av_free(buffer);
+    if (ret < 0)
+        return ret;
+    if (restore_ret != pos) {
+        /* The demuxer's buffered state describes a source that is no longer
+         * where it says it is, so the media cannot be read from here. A
+         * nonnegative but wrong position is reported as EIO; a negative return
+         * is the source's own error. */
+        av_log(s, AV_LOG_ERROR,
+               "Could not restore read position after C2PA verification\n");
+        return restore_ret < 0 ? (int)restore_ret : AVERROR(EIO);
+    }
+
+    return ret;
+}
+
+/*
+ * Verify the detected C2PA manifest and attach the verdict as
+ * AV_PKT_DATA_C2PA side data on the primary stream.
+ *
+ * Verification rereads the whole asset, so it requires a normally seekable
+ * AVIOContext; a non-seekable source (pipe, custom AVIO) is reported as an
+ * error state and is not read.
+ *
+ * Presence is sticky: once a top-level C2PA box has been detected, header
+ * parsing either attaches side data or fails, so a credentialed asset whose
+ * verification fails is still reported and never looks like an uncredentialed
+ * one. Credential verdicts themselves are never fatal.
+ */
+static int mov_attach_c2pa(AVFormatContext *s)
+{
+    MOVContext *mov = s->priv_data;
+    AVIOContext *pb = s->pb;
+    AVStream *st = NULL;
+    FFC2PAResult res = { .state = FF_C2PA_STATE_ERROR };
+    size_t json_len;
+    int level, i, ret;
+
+    if (!mov->c2pa_present)
+        return 0;
+
+    /* Prefer the first video stream, otherwise the first stream. */
+    for (i = 0; i < s->nb_streams; i++) {
+        if (s->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            st = s->streams[i];
+            break;
+        }
+    }
+    if (!st && s->nb_streams > 0)
+        st = s->streams[0];
+    if (!st)
+        return 0;
+
+    if ((pb->seekable & AVIO_SEEKABLE_NORMAL) && pb->read_packet && pb->seek) {
+        ret = mov_verify_c2pa(s, st, &res);
+    } else {
+        av_log(s, AV_LOG_WARNING,
+               "C2PA manifest present but input is not seekable; not verified\n");
+        ret = mov_set_c2pa_side_data(st, FF_C2PA_STATE_ERROR, NULL, 0);
+    }
+    if (ret < 0) {
+        ff_c2pa_result_free(&res);
+        return ret;
+    }
+
+    switch (res.state) {
+    case FF_C2PA_STATE_VALID:
+        level = AV_LOG_INFO;
+        av_log(s, level, "C2PA manifest is valid\n");
+        break;
+    case FF_C2PA_STATE_VALID_UNTRUSTED:
+        level = AV_LOG_INFO;
+        av_log(s, level,
+               "C2PA manifest is valid but the signing certificate is untrusted\n");
+        break;
+    case FF_C2PA_STATE_INVALID:
+        level = AV_LOG_WARNING;
+        av_log(s, level, "C2PA manifest is invalid\n");
+        break;
+    default:
+        level = AV_LOG_WARNING;
+        av_log(s, level, "C2PA manifest could not be verified\n");
+        break;
+    }
+
+    /* The reserved error state stands if the report cannot be attached. */
+    json_len = res.summary_json ? strlen(res.summary_json) : 0;
+    if (json_len &&
+        mov_set_c2pa_side_data(st, res.state, res.summary_json, json_len) < 0)
+        av_log(s, level, "Could not attach the C2PA report\n");
+
+    ff_c2pa_result_free(&res);
+    return 0;
+}
+#endif
+
 static int mov_read_uuid(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
     AVStream *st;
@@ -13006,6 +13202,13 @@ static int mov_read_header(AVFormatContext *s)
     for (i = 0; i < mov->frag_index.nb_items; i++)
         if (mov->frag_index.item[i].moof_offset <= mov->fragment.moof_offset)
             mov->frag_index.item[i].headers_read = 1;
+
+#if CONFIG_LIBC2PA
+    /* Credential verdicts are nonfatal. A failed post-verification restore is
+     * an input I/O failure and must abort before packet reading starts. */
+    if ((err = mov_attach_c2pa(s)) < 0)
+        return err;
+#endif
 
     return 0;
 }
