@@ -391,6 +391,21 @@ enum AVPacketSideDataType {
     AV_PKT_DATA_GAIN_MAP_PARAMS,
 
     /**
+     * C2PA Content Credentials associated with the stream. The payload is a
+     * one-byte validation state (see the values below) followed by the UTF-8
+     * JSON manifest report as produced by the C2PA reader:
+     *
+     * @code
+     * u8    state  (0 valid, 1 valid but untrusted, 2 invalid, 3 error)
+     * u8[]  manifest report JSON (not NUL-terminated)
+     * @endcode
+     *
+     * The manifest binding is verified against the whole asset; see the C2PA
+     * specification (BMFF-based hashing) for the container binding.
+     */
+    AV_PKT_DATA_C2PA,
+
+    /**
      * The number of side data types.
      * This is not part of the public API/ABI in the sense that it may
      * change when new side data types are added.
