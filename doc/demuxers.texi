@@ -1069,8 +1069,9 @@ validation outcome, and aborts header opening with that error. Verification
 reads the input from the start through a separate context, so it requires a
 seekable input; a non-seekable input reports @code{error} and is not read. A
 @code{uuid} box that is not at the top level of the file is not treated as a
-credential. Only the embedded manifest is inspected; a manifest referenced by a
-remote URL is not fetched, so an asset cannot cause network access.
+credential. Only the embedded manifest is inspected. Remote manifests and
+network-dependent identity assertions are not resolved, so an asset cannot
+cause network access.
 
 Files signed with the libc2pa test certificate report as @code{valid_untrusted},
 because the manifest and its hash binding are structurally valid but the test

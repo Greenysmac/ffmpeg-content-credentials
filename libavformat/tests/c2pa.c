@@ -90,6 +90,119 @@ static int check_result_invariant(const char *file)
     return ret;
 }
 
+/*
+ * Read @file through a libc2pa reader built on @context, reporting whether the
+ * reader attempted a did:web resolution that the host policy refused. libc2pa
+ * surfaces such a refused resolution in the report as cawg.ica.did_unavailable
+ * without opening a socket. Returns 1 or 0, or a negative AVERROR.
+ */
+static int c2pa_did_resolution_refused(struct C2paContext *context,
+                                       const char *file, int *refused)
+{
+    C2PAIOContext io = { 0 };
+    struct C2paReader *reader;
+    struct C2paStream *stream;
+    char *json;
+    int ret = 0;
+
+    ret = avio_open(&io.pb, file, AVIO_FLAG_READ);
+    if (ret < 0)
+        return ret;
+
+    reader = c2pa_reader_from_context(context);
+    stream = reader ? c2pa_create_stream((struct StreamContext *)&io,
+                                         c2pa_io_read, c2pa_io_seek, NULL, NULL)
+                    : NULL;
+    reader = stream ? c2pa_reader_with_stream(reader, FF_C2PA_MIME, stream)
+                    : NULL;
+    json = reader ? c2pa_reader_json(reader) : NULL;
+    if (!json || io.error)
+        ret = AVERROR_EXTERNAL;
+    else
+        *refused = !!strstr(json, "cawg.ica.did_unavailable");
+
+    if (json)
+        c2pa_free(json);
+    if (reader)
+        c2pa_free(reader);
+    if (stream)
+        c2pa_release_stream(stream);
+    avio_closep(&io.pb);
+    return ret;
+}
+
+/*
+ * Build a context with CAWG identity decoding enabled and the empty
+ * allowed-hosts policy either present or absent, then report whether a did:web
+ * resolution over @file was refused. Returns a negative AVERROR on failure.
+ */
+static int c2pa_probe_deny_all(const char *file, int deny_all, int *refused)
+{
+    struct C2paSettings *settings = c2pa_settings_new();
+    struct C2paContext *context;
+    int ret;
+
+    if (!settings)
+        return AVERROR_EXTERNAL;
+    if ((deny_all &&
+         c2pa_settings_set_value(settings, "core.allowed_network_hosts",
+                                 "[]") < 0) ||
+        c2pa_settings_set_value(settings, "core.decode_identity_assertions",
+                                "true") < 0) {
+        c2pa_free(settings);
+        return AVERROR_EXTERNAL;
+    }
+    context = c2pa_context_with_settings(settings);
+    if (!context)
+        return AVERROR_EXTERNAL;
+
+    ret = c2pa_did_resolution_refused(context, file, refused);
+    c2pa_free(context);
+    return ret;
+}
+
+/*
+ * The asset must not be able to make libc2pa reach the network, and the two
+ * settings that hold that line are checked independently.
+ *
+ * The verification context disables CAWG identity decoding, so the production
+ * path over @file never enters the did:web resolver and its report must not
+ * carry cawg.ica.did_unavailable. The empty allowed-hosts policy is the global
+ * backstop, checked by a pair of probe contexts that both enable identity
+ * decoding and differ only in that policy: with it the resolver is refused
+ * before any socket is opened, which the report records as
+ * cawg.ica.did_unavailable; without it the resolution proceeds and clears the
+ * marker. The refusal is therefore attributable to the policy alone, offline
+ * and without a network endpoint. (Whether the production context, which keeps
+ * identity decoding off, engages the policy is not observable through the
+ * resolver here and is covered by the end-to-end no-network verification.)
+ */
+static int check_network_disabled(const char *file)
+{
+    FFC2PAResult result = { 0 };
+    AVIOContext *pb = NULL;
+    int with = 0, without = 0;
+    int ret;
+
+    ret = avio_open(&pb, file, AVIO_FLAG_READ);
+    if (ret < 0)
+        return ret;
+    ret = ff_c2pa_verify(NULL, pb, &result);
+    avio_closep(&pb);
+    if (ret >= 0 && result.summary_json &&
+        strstr(result.summary_json, "cawg.ica.did_unavailable"))
+        ret = AVERROR_BUG;
+    ff_c2pa_result_free(&result);
+    if (ret < 0)
+        return ret;
+
+    if ((ret = c2pa_probe_deny_all(file, 1, &with)) < 0 ||
+        (ret = c2pa_probe_deny_all(file, 0, &without)) < 0)
+        return ret;
+
+    return with && !without ? 0 : AVERROR_BUG;
+}
+
 /* Anything shorter than a state plus a report decodes as an error. */
 static int check_side_data_states(void)
 {
@@ -180,8 +293,9 @@ int main(int argc, char **argv)
 {
     int ret;
 
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s <signed input file>\n", argv[0]);
+    if (argc != 3) {
+        av_log(NULL, AV_LOG_ERROR,
+               "Usage: %s <signed input file> <CAWG input file>\n", argv[0]);
         return 1;
     }
 
@@ -197,6 +311,12 @@ int main(int argc, char **argv)
 
     if ((ret = check_result_invariant(argv[1])) < 0) {
         fprintf(stderr, "a failed verification did not leave an error result\n");
+        return 1;
+    }
+
+    if ((ret = check_network_disabled(argv[2])) < 0) {
+        av_log(NULL, AV_LOG_ERROR,
+               "a CAWG identity assertion entered the HTTP resolver\n");
         return 1;
     }
 

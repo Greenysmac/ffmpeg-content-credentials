@@ -47,7 +47,7 @@ FATE_SAMPLES_FFMPEG += $(FATE_C2PA_FFMPEG-yes)
 # coverage links the library objects instead of the installed library.
 FATE_C2PA_LIBAVFORMAT-$(call ALLYES, LIBC2PA FILE_PROTOCOL) += fate-c2pa-wrapper
 fate-c2pa-wrapper: libavformat/tests/c2pa$(EXESUF)
-fate-c2pa-wrapper: CMD = run libavformat/tests/c2pa$(EXESUF) $(TARGET_SAMPLES)/c2pa/video-signed.mp4
+fate-c2pa-wrapper: CMD = run libavformat/tests/c2pa$(EXESUF) $(TARGET_SAMPLES)/c2pa/video-signed.mp4 $(TARGET_SAMPLES)/c2pa/video-cawg-did-web.mp4
 fate-c2pa-wrapper: CMP = null
 
 ifdef SAMPLES

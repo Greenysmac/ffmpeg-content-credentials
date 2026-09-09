@@ -297,36 +297,19 @@ static void c2pa_log_error(void *logctx, int level)
 }
 
 /*
- * Build a libc2pa context for verifying an embedded manifest.
- *
- * Remote manifest fetching is disabled: this feature reads a manifest embedded
- * in the asset, and libc2pa's default would otherwise follow an asset-supplied
- * URL (e.g. an XMP provenance link) using its own HTTP client, outside
- * FFmpeg's protocol whitelist and I/O policy. Returns NULL on failure.
+ * Build a context from @settings, which is consumed. Returns NULL on failure.
  */
-static struct C2paContext *c2pa_build_context(void *logctx)
+static struct C2paContext *c2pa_context_with_settings(struct C2paSettings *settings)
 {
     struct C2paContextBuilder *builder;
-    struct C2paSettings *settings;
-    struct C2paContext *context;
 
     builder = c2pa_context_builder_new();
     if (!builder) {
-        c2pa_log_error(logctx, AV_LOG_WARNING);
+        c2pa_free(settings);
         return NULL;
     }
 
-    settings = c2pa_settings_new();
-    if (!settings) {
-        c2pa_log_error(logctx, AV_LOG_WARNING);
-        c2pa_free(builder);
-        return NULL;
-    }
-
-    if (c2pa_settings_set_value(settings, "verify.remote_manifest_fetch",
-                                "false") < 0 ||
-        c2pa_context_builder_set_settings(builder, settings) < 0) {
-        c2pa_log_error(logctx, AV_LOG_WARNING);
+    if (c2pa_context_builder_set_settings(builder, settings) < 0) {
         c2pa_free(settings);
         c2pa_free(builder);
         return NULL;
@@ -334,7 +317,42 @@ static struct C2paContext *c2pa_build_context(void *logctx)
     c2pa_free(settings);
 
     /* Consumes the builder. */
-    context = c2pa_context_builder_build(builder);
+    return c2pa_context_builder_build(builder);
+}
+
+/*
+ * Build the libc2pa context used to verify an embedded manifest.
+ *
+ * All network access is disabled: this feature reads an embedded manifest, and
+ * libc2pa's defaults would otherwise follow asset-supplied URLs using its own
+ * HTTP client, outside FFmpeg's protocol whitelist and I/O policy. CAWG
+ * identity decoding is disabled separately because the supported SDK warns
+ * that its did:web resolver may not honour the host restriction. Returns NULL
+ * on failure.
+ */
+static struct C2paContext *c2pa_build_context(void *logctx)
+{
+    struct C2paSettings *settings;
+    struct C2paContext *context;
+
+    settings = c2pa_settings_new();
+    if (!settings) {
+        c2pa_log_error(logctx, AV_LOG_WARNING);
+        return NULL;
+    }
+
+    if (c2pa_settings_set_value(settings, "verify.remote_manifest_fetch",
+                                "false") < 0 ||
+        c2pa_settings_set_value(settings, "core.allowed_network_hosts",
+                                "[]") < 0 ||
+        c2pa_settings_set_value(settings, "core.decode_identity_assertions",
+                                "false") < 0) {
+        c2pa_log_error(logctx, AV_LOG_WARNING);
+        c2pa_free(settings);
+        return NULL;
+    }
+
+    context = c2pa_context_with_settings(settings);
     if (!context)
         c2pa_log_error(logctx, AV_LOG_WARNING);
 
