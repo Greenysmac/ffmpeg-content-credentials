@@ -436,6 +436,36 @@ of the other conditions to apply.
 @item brand @var{brand_string}
 Override major brand.
 
+@item c2pa_sign_cert @var{url}
+@itemx c2pa_sign_key @var{url}
+@itemx c2pa_ingredient @var{url}
+Sign the output with a new C2PA (Content Credentials) manifest. All three must
+be set: a PEM certificate chain, the matching PEM private key, and the source
+asset, which is recorded as the parent ingredient. The source's own manifest
+store, if it has one, is carried inside the new manifest together with its
+validation result, so its history is kept. Only available when FFmpeg is built
+with @code{--enable-libc2pa}.
+
+A C2PA manifest binds to the bytes of the file, which muxing rewrites even for
+a stream copy, so a source manifest is never copied to the output as is; it can
+only be kept as an ingredient of a new, signed manifest. Without these options
+no credential is written, and a warning is printed if the input carried one
+(see the mov/mp4 demuxer's @option{export_c2pa}).
+
+Signing needs seekable, non-fragmented MP4 or MOV output that can be reopened
+for reading, as with @code{+faststart}. Room for the manifest is reserved after
+the @code{ftyp} box, and the signed manifest is written into it once the file is
+complete. No network access is made; the signature is not timestamped.
+
+@item c2pa_sign_alg @var{alg}
+Signing algorithm, matching the key: @samp{es256}, @samp{es384}, @samp{es512},
+@samp{ps256}, @samp{ps384}, @samp{ps512} or @samp{ed25519}. Default is
+@samp{es256}.
+
+@item c2pa_action @var{action}
+C2PA action recorded for the output. Default is @samp{c2pa.transcoded}. Use
+@samp{c2pa.repackaged} for a stream copy.
+
 @item empty_hdlr_name @var{bool}
 Enable to skip writing the name inside a @code{hdlr} box.
 Default is @code{false}.
