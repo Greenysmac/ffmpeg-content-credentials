@@ -337,6 +337,22 @@ transcode(){
         run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $ffprobe_opts $tencfile || return
 }
 
+c2pa_sign(){
+    srcfile=$1
+    enc_fmt=$2
+    enc_opt=$3
+    encfile="${outdir}/${test}.${enc_fmt}"
+    test $keep -ge 1 || cleanfiles="$cleanfiles $encfile"
+    tsrcfile=$(target_path $srcfile)
+    tencfile=$(target_path $encfile)
+    # The signed output carries a fresh signature and identifiers, so only
+    # the credential state is compared, not the file checksum.
+    ffmpeg $DEC_OPTS -i $tsrcfile $ENC_OPTS $enc_opt $FLAGS -f $enc_fmt -y $tencfile || return
+    run ffprobe${PROGSUF}${EXECSUF} -export_c2pa 1 -v 0 -select_streams v \
+        -show_entries stream_side_data=c2pa_present,c2pa_validation_state \
+        -of default=nw=1 $tencfile
+}
+
 stream_demux(){
     src_fmt=$1
     srcfile=$2

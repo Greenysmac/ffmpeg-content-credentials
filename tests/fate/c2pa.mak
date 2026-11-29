@@ -36,6 +36,32 @@ fate-c2pa-read-pipe: CMD = cat $(SAMPLES)/c2pa/video-signed-faststart.mp4 | run 
 
 FATE_SAMPLES_FFPROBE += $(FATE_C2PA-yes)
 
+# Signing on output: the source is recorded as the parent ingredient and the
+# output must verify on its own. The C2PA test certificate is not in a trust
+# list, so a correct result is valid_untrusted.
+C2PA_SIGN = -c2pa_sign_cert $(TARGET_SAMPLES)/c2pa/es256_certs.pem \
+            -c2pa_sign_key $(TARGET_SAMPLES)/c2pa/es256_private.key \
+            -c2pa_ingredient $(TARGET_SAMPLES)/c2pa/video-signed.mp4
+
+FATE_C2PA_SIGN-$(call DEMMUX, MOV, MP4, H264_DECODER LIBC2PA) += fate-c2pa-sign-copy
+fate-c2pa-sign-copy: CMD = c2pa_sign $(TARGET_SAMPLES)/c2pa/video-signed.mp4 mp4 "-c copy $(C2PA_SIGN) -c2pa_action c2pa.repackaged"
+
+FATE_C2PA_SIGN-$(call DEMMUX, MOV, MP4, H264_DECODER LIBC2PA) += fate-c2pa-sign-faststart
+fate-c2pa-sign-faststart: CMD = c2pa_sign $(TARGET_SAMPLES)/c2pa/video-signed.mp4 mp4 "-c copy -movflags +faststart $(C2PA_SIGN) -c2pa_action c2pa.repackaged"
+
+FATE_C2PA_SIGN-$(call DEMMUX, MOV, MOV, H264_DECODER LIBC2PA) += fate-c2pa-sign-mov
+fate-c2pa-sign-mov: CMD = c2pa_sign $(TARGET_SAMPLES)/c2pa/video-signed.mp4 mov "-c copy $(C2PA_SIGN) -c2pa_action c2pa.repackaged"
+
+FATE_C2PA_SIGN-$(call DEMMUX, MOV, MP4, H264_DECODER MPEG4_ENCODER MPEG4_DECODER LIBC2PA) += fate-c2pa-sign-transcode
+fate-c2pa-sign-transcode: CMD = c2pa_sign $(TARGET_SAMPLES)/c2pa/video-signed.mp4 mp4 "-c:v mpeg4 $(C2PA_SIGN)"
+
+# A tampered source can still be the parent: its failed binding is recorded in
+# the ingredient, and the new manifest verifies against the new bytes.
+FATE_C2PA_SIGN-$(call DEMMUX, MOV, MP4, H264_DECODER LIBC2PA) += fate-c2pa-sign-tampered
+fate-c2pa-sign-tampered: CMD = c2pa_sign $(TARGET_SAMPLES)/c2pa/video-tampered.mp4 mp4 "-c copy -c2pa_sign_cert $(TARGET_SAMPLES)/c2pa/es256_certs.pem -c2pa_sign_key $(TARGET_SAMPLES)/c2pa/es256_private.key -c2pa_ingredient $(TARGET_SAMPLES)/c2pa/video-tampered.mp4 -c2pa_action c2pa.repackaged"
+
+FATE_SAMPLES_FFMPEG += $(FATE_C2PA_SIGN-yes)
+
 # The same bogus-box file must still demux to its ordinary packets, proving a
 # broken credential does not corrupt media addressing (framecrc, not a probe).
 FATE_C2PA_FFMPEG-$(call FRAMECRC, MOV, H264, LIBC2PA) += fate-c2pa-read-error-decode
@@ -54,4 +80,4 @@ ifdef SAMPLES
 FATE-$(CONFIG_AVFORMAT) += $(FATE_C2PA_LIBAVFORMAT-yes)
 endif
 
-fate-c2pa: $(FATE_C2PA-yes) $(FATE_C2PA_FFMPEG-yes) $(FATE_C2PA_LIBAVFORMAT-yes)
+fate-c2pa: $(FATE_C2PA-yes) $(FATE_C2PA_FFMPEG-yes) $(FATE_C2PA_SIGN-yes) $(FATE_C2PA_LIBAVFORMAT-yes)
