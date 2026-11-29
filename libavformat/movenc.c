@@ -33,6 +33,9 @@
 #include "dovi_isom.h"
 #include "riff.h"
 #include "avio.h"
+#if CONFIG_LIBC2PA
+#include "c2pa.h"
+#endif
 #include "iamf_writer.h"
 #include "isom.h"
 #include "av1.h"
@@ -54,6 +57,7 @@
 #include "libavcodec/raw.h"
 #include "internal.h"
 #include "libavutil/avstring.h"
+#include "libavutil/bprint.h"
 #include "libavutil/channel_layout.h"
 #include "libavutil/csp.h"
 #include "libavutil/intfloat.h"
@@ -80,6 +84,13 @@
 
 static const AVOption options[] = {
     { "brand",    "Override major brand", offsetof(MOVMuxContext, major_brand),   AV_OPT_TYPE_STRING, {.str = NULL}, .flags = AV_OPT_FLAG_ENCODING_PARAM },
+#if CONFIG_LIBC2PA
+    { "c2pa_action", "C2PA action recorded for the output", offsetof(MOVMuxContext, c2pa_action), AV_OPT_TYPE_STRING, {.str = "c2pa.transcoded"}, .flags = AV_OPT_FLAG_ENCODING_PARAM },
+    { "c2pa_ingredient", "Source asset recorded as the parent ingredient of the C2PA manifest", offsetof(MOVMuxContext, c2pa_ingredient), AV_OPT_TYPE_STRING, {.str = NULL}, .flags = AV_OPT_FLAG_ENCODING_PARAM },
+    { "c2pa_sign_alg", "C2PA signing algorithm", offsetof(MOVMuxContext, c2pa_sign_alg), AV_OPT_TYPE_STRING, {.str = "es256"}, .flags = AV_OPT_FLAG_ENCODING_PARAM },
+    { "c2pa_sign_cert", "Sign the output with a C2PA manifest, using this PEM certificate chain", offsetof(MOVMuxContext, c2pa_sign_cert), AV_OPT_TYPE_STRING, {.str = NULL}, .flags = AV_OPT_FLAG_ENCODING_PARAM },
+    { "c2pa_sign_key", "PEM private key for C2PA signing", offsetof(MOVMuxContext, c2pa_sign_key), AV_OPT_TYPE_STRING, {.str = NULL}, .flags = AV_OPT_FLAG_ENCODING_PARAM },
+#endif
     { "empty_hdlr_name", "write zero-length name string in hdlr atoms within mdia and minf atoms", offsetof(MOVMuxContext, empty_hdlr_name), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, AV_OPT_FLAG_ENCODING_PARAM},
     { "encryption_key", "The media encryption key (hex)", offsetof(MOVMuxContext, encryption_key), AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_ENCODING_PARAM },
     { "encryption_kid", "The media encryption key identifier (hex)", offsetof(MOVMuxContext, encryption_kid), AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_ENCODING_PARAM },
@@ -8529,6 +8540,10 @@ static void mov_free(AVFormatContext *s)
 {
     MOVMuxContext *mov = s->priv_data;
 
+#if CONFIG_LIBC2PA
+    ff_c2pa_sign_free(&mov->c2pa_signer);
+#endif
+
     for (int i = 0; i < s->nb_streams; i++)
         s->streams[i]->priv_data = NULL;
 
@@ -9372,6 +9387,176 @@ static int mov_init(AVFormatContext *s)
     return 0;
 }
 
+#if CONFIG_LIBC2PA
+static int mov_c2pa_read_file(AVFormatContext *s, const char *url, char **out)
+{
+    AVIOContext *pb;
+    AVBPrint bp;
+    int ret;
+
+    ret = s->io_open(s, &pb, url, AVIO_FLAG_READ, NULL);
+    if (ret < 0) {
+        av_log(s, AV_LOG_ERROR, "Could not open %s\n", url);
+        return ret;
+    }
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    ret = avio_read_to_bprint(pb, &bp, 1 << 20);
+    ff_format_io_close(s, &pb);
+    if (ret < 0) {
+        av_bprint_finalize(&bp, NULL);
+        return ret;
+    }
+
+    return av_bprint_finalize(&bp, out);
+}
+
+/*
+ * Title recorded for an asset: the last path component only, so that user
+ * info, query strings and fragments of a URL never end up in a signed
+ * manifest. Local paths are used as they are.
+ */
+static const char *mov_c2pa_title(const char *url, char *buf, int size)
+{
+    const char *proto = avio_find_protocol_name(url);
+
+    if (!proto || !strcmp(proto, "file")) {
+        av_strstart(url, "file:", &url);
+        av_strlcpy(buf, av_basename(url), size);
+    } else {
+        char path[1024];
+
+        av_url_split(NULL, 0, NULL, 0, NULL, 0, NULL, path, sizeof(path), url);
+        path[strcspn(path, "?#")] = '\0';
+        av_strlcpy(buf, av_basename(path), size);
+    }
+
+    return buf[0] && strcmp(buf, ".") ? buf : NULL;
+}
+
+/*
+ * A credential cannot be copied to the output: its hard binding covers bytes
+ * that muxing rewrites. Say so instead of dropping it silently.
+ */
+static void mov_c2pa_warn_dropped(AVFormatContext *s)
+{
+    for (int i = 0; i < s->nb_streams; i++) {
+        const AVCodecParameters *par = s->streams[i]->codecpar;
+
+        if (av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
+                                    AV_PKT_DATA_C2PA)) {
+            av_log(s, AV_LOG_WARNING, "The input C2PA credential is not "
+                   "carried to the output; set c2pa_sign_cert, c2pa_sign_key "
+                   "and c2pa_ingredient to sign a new manifest\n");
+            return;
+        }
+    }
+}
+
+/*
+ * Reserve room for the signed manifest. It is written right after ftyp so
+ * every later offset already accounts for it; the trailer overwrites it with
+ * a signed box of the same size.
+ */
+static int mov_c2pa_write_placeholder(AVFormatContext *s)
+{
+    MOVMuxContext *mov = s->priv_data;
+    FFC2PASignParams params = { 0 };
+    AVIOContext *ingredient;
+    char *cert = NULL, *key = NULL;
+    char title[256], ingredient_title[256];
+    uint8_t *placeholder;
+    int size, ret;
+
+    if (!mov->c2pa_sign_cert && !mov->c2pa_sign_key && !mov->c2pa_ingredient) {
+        mov_c2pa_warn_dropped(s);
+        return 0;
+    }
+    if (!mov->c2pa_sign_cert || !mov->c2pa_sign_key || !mov->c2pa_ingredient) {
+        av_log(s, AV_LOG_ERROR, "C2PA signing needs c2pa_sign_cert, "
+               "c2pa_sign_key and c2pa_ingredient\n");
+        return AVERROR(EINVAL);
+    }
+    if (!(mov->mode & (MODE_MP4 | MODE_MOV)) ||
+        mov->flags & (FF_MOV_FLAG_FRAGMENT | FF_MOV_FLAG_DELAY_MOOV |
+                      FF_MOV_FLAG_HYBRID_FRAGMENTED)) {
+        av_log(s, AV_LOG_ERROR, "C2PA signing is only supported for "
+               "non-fragmented MP4 and MOV output\n");
+        return AVERROR_PATCHWELCOME;
+    }
+    if (!(s->pb->seekable & AVIO_SEEKABLE_NORMAL)) {
+        av_log(s, AV_LOG_ERROR, "C2PA signing requires seekable output\n");
+        return AVERROR(EINVAL);
+    }
+
+    if ((ret = mov_c2pa_read_file(s, mov->c2pa_sign_cert, &cert)) < 0 ||
+        (ret = mov_c2pa_read_file(s, mov->c2pa_sign_key, &key)) < 0)
+        goto end;
+
+    ret = s->io_open(s, &ingredient, mov->c2pa_ingredient, AVIO_FLAG_READ, NULL);
+    if (ret < 0) {
+        av_log(s, AV_LOG_ERROR, "Could not open %s\n", mov->c2pa_ingredient);
+        goto end;
+    }
+
+    params.format            = mov->mode == MODE_MOV ? "video/quicktime" : "video/mp4";
+    params.title             = mov_c2pa_title(s->url, title, sizeof(title));
+    params.cert_pem          = cert;
+    params.key_pem           = key;
+    params.alg               = mov->c2pa_sign_alg;
+    params.action            = mov->c2pa_action;
+    params.ingredient_format = av_match_ext(mov->c2pa_ingredient, "mov") ?
+                               "video/quicktime" : "video/mp4";
+    params.ingredient_title  = mov_c2pa_title(mov->c2pa_ingredient,
+                                              ingredient_title,
+                                              sizeof(ingredient_title));
+
+    ret = ff_c2pa_sign_init(s, &mov->c2pa_signer, &params, ingredient,
+                            &placeholder, &size);
+    ff_format_io_close(s, &ingredient);
+    if (ret < 0)
+        goto end;
+
+    mov->c2pa_pos = avio_tell(s->pb);
+    avio_write(s->pb, placeholder, size);
+    av_free(placeholder);
+
+end:
+    av_free(cert);
+    av_freep(&key);
+    return ret;
+}
+
+/* Hash the finished file and patch the signed manifest over the placeholder. */
+static int mov_c2pa_sign(AVFormatContext *s)
+{
+    MOVMuxContext *mov = s->priv_data;
+    AVIOContext *read_pb;
+    uint8_t *manifest;
+    int64_t pos;
+    int size, ret;
+
+    pos = avio_tell(s->pb);
+    avio_flush(s->pb);
+    ret = s->io_open(s, &read_pb, s->url, AVIO_FLAG_READ, NULL);
+    if (ret < 0) {
+        av_log(s, AV_LOG_ERROR, "Unable to re-open %s output file to sign "
+               "it\n", s->url);
+        return ret;
+    }
+    ret = ff_c2pa_sign_finish(s, mov->c2pa_signer, read_pb, &manifest, &size);
+    ff_format_io_close(s, &read_pb);
+    if (ret < 0)
+        return ret;
+
+    avio_seek(s->pb, mov->c2pa_pos, SEEK_SET);
+    avio_write(s->pb, manifest, size);
+    av_free(manifest);
+    avio_seek(s->pb, pos, SEEK_SET);
+
+    return s->pb->error;
+}
+#endif
+
 static int mov_write_header(AVFormatContext *s)
 {
     AVIOContext *pb = s->pb;
@@ -9455,6 +9640,11 @@ static int mov_write_header(AVFormatContext *s)
         if ((ret = mov_write_identification(pb, s)) < 0)
             return ret;
     }
+
+#if CONFIG_LIBC2PA
+    if ((ret = mov_c2pa_write_placeholder(s)) < 0)
+        return ret;
+#endif
 
     if (mov->reserved_moov_size){
         mov->reserved_header_pos = avio_tell(pb);
@@ -9776,6 +9966,11 @@ static int mov_write_trailer(AVFormatContext *s)
             // risk for an unreadable file if writing the final moov fails.
             mov_write_mdat_size(s);
         }
+
+#if CONFIG_LIBC2PA
+        if (mov->c2pa_signer && (res = mov_c2pa_sign(s)) < 0)
+            return res;
+#endif
 
         res = 0;
     } else {

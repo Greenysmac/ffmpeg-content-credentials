@@ -276,6 +276,14 @@ typedef struct MOVMuxContext {
     int avif_extent_length[2];   // index 0 is YUV and 1 is Alpha.
     int is_animated_avif;
     int avif_loop_count;
+
+    char *c2pa_sign_cert;
+    char *c2pa_sign_key;
+    char *c2pa_sign_alg;
+    char *c2pa_ingredient;
+    char *c2pa_action;
+    struct FFC2PASigner *c2pa_signer;
+    int64_t c2pa_pos;
 } MOVMuxContext;
 
 #define FF_MOV_FLAG_RTP_HINT              (1 <<  0)
