@@ -1,5 +1,5 @@
 /*
- * C2PA manifest verification wrapper
+ * C2PA manifest verification and signing wrapper
  *
  * This file is part of FFmpeg.
  *
@@ -18,18 +18,21 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <inttypes.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "libavutil/avstring.h"
+#include "libavutil/bprint.h"
 #include "libavutil/error.h"
 #include "libavutil/log.h"
 #include "libavutil/mem.h"
 
 #include "avio.h"
 #include "c2pa.h"
+#include "version.h"
 
 #include <c2pa.h>
 
@@ -321,7 +324,7 @@ static struct C2paContext *c2pa_context_with_settings(struct C2paSettings *setti
 }
 
 /*
- * Build the libc2pa context used to verify an embedded manifest.
+ * Settings shared by verification and signing.
  *
  * All network access is disabled: this feature reads an embedded manifest, and
  * libc2pa's defaults would otherwise follow asset-supplied URLs using its own
@@ -330,12 +333,10 @@ static struct C2paContext *c2pa_context_with_settings(struct C2paSettings *setti
  * that its did:web resolver may not honour the host restriction. Returns NULL
  * on failure.
  */
-static struct C2paContext *c2pa_build_context(void *logctx)
+static struct C2paSettings *c2pa_locked_settings(void *logctx)
 {
-    struct C2paSettings *settings;
-    struct C2paContext *context;
+    struct C2paSettings *settings = c2pa_settings_new();
 
-    settings = c2pa_settings_new();
     if (!settings) {
         c2pa_log_error(logctx, AV_LOG_WARNING);
         return NULL;
@@ -352,6 +353,22 @@ static struct C2paContext *c2pa_build_context(void *logctx)
         return NULL;
     }
 
+    return settings;
+}
+
+/*
+ * Build the libc2pa context used to verify an embedded manifest. Returns NULL
+ * on failure.
+ */
+static struct C2paContext *c2pa_build_context(void *logctx)
+{
+    struct C2paSettings *settings;
+    struct C2paContext *context;
+
+    settings = c2pa_locked_settings(logctx);
+    if (!settings)
+        return NULL;
+
     context = c2pa_context_with_settings(settings);
     if (!context)
         c2pa_log_error(logctx, AV_LOG_WARNING);
@@ -359,25 +376,12 @@ static struct C2paContext *c2pa_build_context(void *logctx)
     return context;
 }
 
-int ff_c2pa_verify(void *logctx, AVIOContext *asset, FFC2PAResult *out)
+/* Refuse an unexpected libc2pa version: the 0.x C API changes across
+ * releases. */
+static int c2pa_check_version(void *logctx)
 {
-    struct C2paContext *context = NULL;
-    struct C2paReader *reader = NULL;
-    struct C2paStream *stream = NULL;
-    C2PAIOContext io = { .pb = asset };
-    char *version = NULL;
-    char *json = NULL;
-    int ret = 0;
+    char *version = c2pa_version();
 
-    out->state = FF_C2PA_STATE_ERROR;
-    out->summary_json = NULL;
-
-    if (!asset)
-        return AVERROR(EINVAL);
-
-    /* The 0.x C API changes across releases; refuse an unexpected version
-     * rather than risk misreading a report from an unsupported ABI. */
-    version = c2pa_version();
     if (!version || !ff_c2pa_version_supported(version)) {
         av_log(logctx, AV_LOG_WARNING,
                "libc2pa version \"%s\" is not the supported %s\n",
@@ -387,6 +391,29 @@ int ff_c2pa_verify(void *logctx, AVIOContext *asset, FFC2PAResult *out)
         return AVERROR_EXTERNAL;
     }
     c2pa_free(version);
+
+    return 0;
+}
+
+int ff_c2pa_verify(void *logctx, AVIOContext *asset, FFC2PAResult *out)
+{
+    struct C2paContext *context = NULL;
+    struct C2paReader *reader = NULL;
+    struct C2paStream *stream = NULL;
+    C2PAIOContext io = { .pb = asset };
+    char *json = NULL;
+    int ret = 0;
+
+    out->state = FF_C2PA_STATE_ERROR;
+    out->summary_json = NULL;
+
+    if (!asset)
+        return AVERROR(EINVAL);
+
+    /* Refuse an unexpected version rather than risk misreading a report from
+     * an unsupported ABI. */
+    if ((ret = c2pa_check_version(logctx)) < 0)
+        return ret;
 
     context = c2pa_build_context(logctx);
     if (!context) {
@@ -462,4 +489,297 @@ void ff_c2pa_result_free(FFC2PAResult *res)
         return;
     av_freep(&res->summary_json);
     res->state = FF_C2PA_STATE_ERROR;
+}
+
+struct FFC2PASigner {
+    struct C2paContext *context;
+    struct C2paBuilder *builder;
+    char *format;
+    int64_t placeholder_size;
+};
+
+/* Append @p str to @p bp as a JSON string literal. */
+static void c2pa_bprint_json_string(AVBPrint *bp, const char *str)
+{
+    av_bprint_chars(bp, '"', 1);
+    for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+        if (*p == '"' || *p == '\\')
+            av_bprintf(bp, "\\%c", *p);
+        else if (*p < 0x20)
+            av_bprintf(bp, "\\u%04x", *p);
+        else
+            av_bprint_chars(bp, *p, 1);
+    }
+    av_bprint_chars(bp, '"', 1);
+}
+
+/* Return an av_malloc()ed JSON document, or NULL on allocation failure. */
+static char *c2pa_bprint_finish(AVBPrint *bp)
+{
+    char *str;
+
+    if (!av_bprint_is_complete(bp) || av_bprint_finalize(bp, &str) < 0) {
+        av_bprint_finalize(bp, NULL);
+        return NULL;
+    }
+    return str;
+}
+
+static char *c2pa_manifest_definition(const FFC2PASignParams *params)
+{
+    AVBPrint bp;
+
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    av_bprintf(&bp, "{\"claim_generator_info\":[{\"name\":\"FFmpeg\","
+                    "\"version\":\"" AV_STRINGIFY(LIBAVFORMAT_VERSION) "\"}],"
+                    "\"format\":");
+    c2pa_bprint_json_string(&bp, params->format);
+    if (params->title) {
+        av_bprintf(&bp, ",\"title\":");
+        c2pa_bprint_json_string(&bp, params->title);
+    }
+    av_bprintf(&bp, "}");
+
+    return c2pa_bprint_finish(&bp);
+}
+
+static char *c2pa_ingredient_definition(const FFC2PASignParams *params)
+{
+    AVBPrint bp;
+
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    av_bprintf(&bp, "{\"relationship\":\"parentOf\"");
+    if (params->ingredient_title) {
+        av_bprintf(&bp, ",\"title\":");
+        c2pa_bprint_json_string(&bp, params->ingredient_title);
+    }
+    av_bprintf(&bp, "}");
+
+    return c2pa_bprint_finish(&bp);
+}
+
+static char *c2pa_action_definition(const FFC2PASignParams *params)
+{
+    AVBPrint bp;
+
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    av_bprintf(&bp, "{\"action\":");
+    c2pa_bprint_json_string(&bp, params->action);
+    av_bprintf(&bp, "}");
+
+    return c2pa_bprint_finish(&bp);
+}
+
+/* Copy libc2pa-owned bytes into an av_malloc()ed buffer and free them. */
+static int c2pa_take_bytes(const unsigned char *src, int64_t len,
+                           uint8_t **out, int *size)
+{
+    int ret = 0;
+
+    *out = NULL;
+    *size = 0;
+    if (len <= 0 || len > INT_MAX) {
+        ret = AVERROR_EXTERNAL;
+    } else if (!(*out = av_memdup(src, len))) {
+        ret = AVERROR(ENOMEM);
+    } else {
+        *size = len;
+    }
+    if (src)
+        c2pa_free(src);
+
+    return ret;
+}
+
+int ff_c2pa_sign_init(void *logctx, FFC2PASigner **out,
+                      const FFC2PASignParams *params, AVIOContext *ingredient,
+                      uint8_t **placeholder, int *size)
+{
+    struct C2paSettings *settings = NULL;
+    struct C2paContextBuilder *ctx_builder = NULL;
+    struct C2paSigner *c2pa_signer;
+    struct C2paStream *stream = NULL;
+    C2PAIOContext io = { .pb = ingredient };
+    C2paSignerInfo info = {
+        .alg         = params->alg,
+        .sign_cert   = params->cert_pem,
+        .private_key = params->key_pem,
+    };
+    const unsigned char *bytes = NULL;
+    char *manifest_json = NULL, *ingredient_json = NULL, *action_json = NULL;
+    FFC2PASigner *signer;
+    int64_t len;
+    int ret;
+
+    *out = NULL;
+    *placeholder = NULL;
+    *size = 0;
+
+    if ((ret = c2pa_check_version(logctx)) < 0)
+        return ret;
+
+    signer = av_mallocz(sizeof(*signer));
+    if (!signer)
+        return AVERROR(ENOMEM);
+    signer->format = av_strdup(params->format);
+    manifest_json   = c2pa_manifest_definition(params);
+    ingredient_json = c2pa_ingredient_definition(params);
+    action_json     = c2pa_action_definition(params);
+    if (!signer->format || !manifest_json || !ingredient_json || !action_json) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    ret = AVERROR_EXTERNAL;
+    settings = c2pa_locked_settings(logctx);
+    if (!settings)
+        goto fail;
+    /* Video thumbnails are not supported by the SDK's thumbnail generator. */
+    if (c2pa_settings_set_value(settings, "builder.thumbnail.enabled",
+                                "false") < 0) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+
+    c2pa_signer = c2pa_signer_from_info(&info);
+    if (!c2pa_signer) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+
+    ctx_builder = c2pa_context_builder_new();
+    if (!ctx_builder) {
+        c2pa_free(c2pa_signer);
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+    /* Consumes the signer. */
+    if (c2pa_context_builder_set_signer(ctx_builder, c2pa_signer) < 0 ||
+        c2pa_context_builder_set_settings(ctx_builder, settings) < 0) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+    /* Consumes the context builder. */
+    signer->context = c2pa_context_builder_build(ctx_builder);
+    ctx_builder = NULL;
+    if (!signer->context) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+
+    signer->builder = c2pa_builder_from_context(signer->context);
+    if (signer->builder)
+        /* Consumes the builder and returns a configured one. */
+        signer->builder = c2pa_builder_with_definition(signer->builder,
+                                                       manifest_json);
+    if (!signer->builder ||
+        c2pa_builder_set_intent(signer->builder, Edit, Empty) < 0) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+
+    stream = c2pa_create_stream((struct StreamContext *)&io,
+                                c2pa_io_read, c2pa_io_seek, NULL, NULL);
+    if (!stream) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+    if (c2pa_builder_add_ingredient_from_stream(signer->builder, ingredient_json,
+                                                params->ingredient_format,
+                                                stream) < 0 || io.error) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        if (io.error)
+            ret = io.error;
+        goto fail;
+    }
+    if (c2pa_builder_add_action(signer->builder, action_json) < 0) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+
+    len = c2pa_builder_placeholder(signer->builder, signer->format, &bytes);
+    if (len < 0) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        goto fail;
+    }
+    if ((ret = c2pa_take_bytes(bytes, len, placeholder, size)) < 0)
+        goto fail;
+    signer->placeholder_size = len;
+
+    *out = signer;
+    ret = 0;
+
+fail:
+    if (ret < 0)
+        ff_c2pa_sign_free(&signer);
+    if (stream)
+        c2pa_release_stream(stream);
+    if (ctx_builder)
+        c2pa_free(ctx_builder);
+    if (settings)
+        c2pa_free(settings);
+    av_free(manifest_json);
+    av_free(ingredient_json);
+    av_free(action_json);
+
+    return ret;
+}
+
+int ff_c2pa_sign_finish(void *logctx, FFC2PASigner *signer, AVIOContext *asset,
+                        uint8_t **manifest, int *size)
+{
+    struct C2paStream *stream;
+    C2PAIOContext io = { .pb = asset };
+    const unsigned char *bytes = NULL;
+    int64_t len;
+    int ret;
+
+    *manifest = NULL;
+    *size = 0;
+
+    stream = c2pa_create_stream((struct StreamContext *)&io,
+                                c2pa_io_read, c2pa_io_seek, NULL, NULL);
+    if (!stream) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        return AVERROR_EXTERNAL;
+    }
+    ret = c2pa_builder_update_hash_from_stream(signer->builder, signer->format,
+                                               stream);
+    c2pa_release_stream(stream);
+    if (io.error)
+        return io.error;
+    if (ret < 0) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        return AVERROR_EXTERNAL;
+    }
+
+    len = c2pa_builder_sign_embeddable(signer->builder, signer->format, &bytes);
+    if (len < 0) {
+        c2pa_log_error(logctx, AV_LOG_ERROR);
+        return AVERROR_EXTERNAL;
+    }
+    /* The box is patched in place, so it must not change size. */
+    if (len != signer->placeholder_size) {
+        c2pa_free(bytes);
+        av_log(logctx, AV_LOG_ERROR,
+               "Signed C2PA manifest is %"PRId64" bytes, expected %"PRId64"\n",
+               len, signer->placeholder_size);
+        return AVERROR_EXTERNAL;
+    }
+
+    return c2pa_take_bytes(bytes, len, manifest, size);
+}
+
+void ff_c2pa_sign_free(FFC2PASigner **psigner)
+{
+    FFC2PASigner *signer = *psigner;
+
+    if (!signer)
+        return;
+    if (signer->builder)
+        c2pa_free(signer->builder);
+    if (signer->context)
+        c2pa_free(signer->context);
+    av_free(signer->format);
+    av_freep(psigner);
 }

@@ -1,5 +1,5 @@
 /*
- * C2PA manifest verification wrapper
+ * C2PA manifest verification and signing wrapper
  *
  * This file is part of FFmpeg.
  *
@@ -20,7 +20,8 @@
 
 /**
  * @file
- * Thin wrapper around the external libc2pa (c2pa_c_ffi) verification API.
+ * Thin wrapper around the external libc2pa (c2pa_c_ffi) verification and
+ * signing API.
  *
  * This is the only file in the tree that includes the libc2pa header; no
  * libc2pa type appears on the surface below, so a version bump of the
@@ -101,5 +102,67 @@ int ff_c2pa_verify(void *logctx, AVIOContext *asset, FFC2PAResult *out);
  * Safe to call on a zero-initialized or already-freed result.
  */
 void ff_c2pa_result_free(FFC2PAResult *res);
+
+/**
+ * Signing state for one output asset. Opaque: the libc2pa builder and signer
+ * stay inside c2pa.c.
+ */
+typedef struct FFC2PASigner FFC2PASigner;
+
+/**
+ * Parameters for signing an output asset.
+ */
+typedef struct FFC2PASignParams {
+    const char *format;            ///< MIME type of the output asset
+    const char *title;             ///< title recorded for the output, may be NULL
+    const char *cert_pem;          ///< signing certificate chain, PEM
+    const char *key_pem;           ///< private key, PEM
+    const char *alg;               ///< signing algorithm name, e.g. "es256"
+    const char *action;            ///< C2PA action label, e.g. "c2pa.transcoded"
+    const char *ingredient_format; ///< MIME type of the source asset
+    const char *ingredient_title;  ///< title recorded for the source, may be NULL
+} FFC2PASignParams;
+
+/**
+ * Start signing an output asset whose parent is @p ingredient.
+ *
+ * The source asset is recorded as the parentOf ingredient, carrying its own
+ * manifest store (if any) and its validation status, so the history of the
+ * source is kept even though its hard binding cannot survive the rewrite.
+ * Network access is disabled as for verification, and no timestamp authority
+ * is contacted.
+ *
+ * On success a placeholder is returned that the caller must write into the
+ * asset as a top-level box before the media data is laid out, so that later
+ * offsets account for it. ff_c2pa_sign_finish() produces a signed box of
+ * exactly the same size to overwrite it with.
+ *
+ * @param logctx      context for av_log, may be NULL
+ * @param out         set to the new signer on success
+ * @param params      signing parameters
+ * @param ingredient  seekable AVIOContext over the whole source asset
+ * @param placeholder set to an av_malloc()ed placeholder box
+ * @param size        set to the placeholder size in bytes
+ * @return 0 on success, a negative AVERROR on failure
+ */
+int ff_c2pa_sign_init(void *logctx, FFC2PASigner **out,
+                      const FFC2PASignParams *params, AVIOContext *ingredient,
+                      uint8_t **placeholder, int *size);
+
+/**
+ * Hash the finished asset and sign the manifest.
+ *
+ * @param asset    seekable AVIOContext reading the complete output asset,
+ *                 with the placeholder in place
+ * @param manifest set to an av_malloc()ed signed box, the same size as the
+ *                 placeholder
+ * @param size     set to the size of @p manifest
+ * @return 0 on success, a negative AVERROR on failure
+ */
+int ff_c2pa_sign_finish(void *logctx, FFC2PASigner *signer, AVIOContext *asset,
+                        uint8_t **manifest, int *size);
+
+/** Free a signer and set the pointer to NULL. Safe on NULL. */
+void ff_c2pa_sign_free(FFC2PASigner **signer);
 
 #endif /* AVFORMAT_C2PA_H */
